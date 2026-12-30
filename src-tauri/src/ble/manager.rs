@@ -19,7 +19,8 @@ use super::listener::Listener;
 use super::move_coord::MoveCoordinator;
 use super::{linak, write_no_response, DeskError};
 
-const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+/// An idle desk advertises rarely: one took 5 s to show up.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 /// CoreBluetooth never gives up on a connect by itself, and we hold the
 /// controller lock while waiting. Generous: an idle DPG1C took 13 s.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -773,13 +774,13 @@ async fn first_adapter() -> Result<Adapter, DeskError> {
 
 /// Adapter-level scan for a specific peripheral id. Free function (no
 /// `&self`) so the watchdog can run it without holding the controller
-/// mutex — commands like `disconnect` stay responsive during the ~6 s
-/// scan window. Caller owns transitioning the state machine.
+/// mutex — commands like `disconnect` stay responsive during the
+/// scan. Caller owns transitioning the state machine.
 pub(crate) async fn scan_for_address(address: &str) -> Result<Peripheral, DeskError> {
     let adapter = first_adapter().await?;
     adapter.start_scan(ScanFilter::default()).await?;
 
-    let deadline = time::Instant::now() + Duration::from_secs(6);
+    let deadline = time::Instant::now() + SCAN_TIMEOUT;
     let mut peripheral: Option<Peripheral> = None;
     while time::Instant::now() < deadline {
         for p in adapter.peripherals().await? {

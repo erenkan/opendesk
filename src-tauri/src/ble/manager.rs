@@ -21,8 +21,8 @@ use super::{linak, write_no_response, DeskError};
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 /// CoreBluetooth never gives up on a connect by itself, and we hold the
-/// controller lock while waiting.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// controller lock while waiting. Generous: an idle DPG1C took 13 s.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A cached handle either connects fast or is stale.
 const CACHED_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);

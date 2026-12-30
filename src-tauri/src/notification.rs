@@ -13,13 +13,12 @@ mod macos {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::Bool;
-    use objc2_foundation::{NSArray, NSBundle, NSError, NSString, NSURL};
+    use objc2_foundation::{NSBundle, NSError, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationAttachment,
-        UNNotificationRequest, UNUserNotificationCenter,
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNUserNotificationCenter,
     };
-    use tauri::path::BaseDirectory;
-    use tauri::{AppHandle, Emitter, Manager};
+    use tauri::{AppHandle, Emitter};
 
     use crate::events::{DeskErrorPayload, EVT_ERROR};
 
@@ -62,15 +61,12 @@ mod macos {
         );
     }
 
-    pub fn send(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
+    pub fn send(_app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
         let center = center().ok_or("notifications need the bundled .app")?;
 
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
         content.setBody(&NSString::from_str(body));
-        if let Some(icon) = icon_attachment(app) {
-            content.setAttachments(&NSArray::from_retained_slice(&[icon]));
-        }
 
         let id = NSString::from_str(&format!("opendesk-{}", uuid::Uuid::new_v4()));
         let request =
@@ -83,24 +79,6 @@ mod macos {
         });
         center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
         Ok(())
-    }
-
-    fn icon_attachment(app: &AppHandle) -> Option<Retained<UNNotificationAttachment>> {
-        let path = ["icon.png", "icon.icns"]
-            .iter()
-            .filter_map(|name| app.path().resolve(name, BaseDirectory::Resource).ok())
-            .find(|p| p.exists())?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        // SAFETY: no options dictionary is passed.
-        unsafe {
-            UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
-                &NSString::from_str("opendesk-icon"),
-                &url,
-                None,
-            )
-        }
-        .map_err(|e| log::warn!("notification icon failed: {e}"))
-        .ok()
     }
 }
 

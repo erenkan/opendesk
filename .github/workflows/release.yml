@@ -41,7 +41,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_TAG }}
 
@@ -55,7 +55,7 @@ jobs:
       - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: pnpm
@@ -142,7 +142,7 @@ jobs:
           done
           [[ "$fail" -eq 0 ]] || exit 1
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # macOS signing + notarization. tauri-action picks these up
@@ -160,7 +160,7 @@ jobs:
           releaseName: ${{ env.RELEASE_TAG }}
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           # createUpdaterArtifacts lives in this overlay so local
           # `pnpm tauri build` doesn't need the signing key — only CI
           # does. Path is relative to the repo root (CWD of tauri-action).

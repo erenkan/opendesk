@@ -12,9 +12,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit OpenDesk", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &sep, &quit])?;
 
-    let tray = TrayIconBuilder::with_id("tray")
-        .icon(icon)
-        .icon_as_template(true)
+    TrayIconBuilder::with_id("tray")
+        .icon_templated(icon)
         .tooltip("OpenDesk")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -34,69 +33,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 if toggles_panel(button, button_state) {
                     toggle_popover(tray.app_handle(), Some(rect));
                 }
-                #[cfg(target_os = "macos")]
-                if (button, button_state) == (MouseButton::Right, MouseButtonState::Down) {
-                    if let Err(e) = detached_menu::open(tray) {
-                        log::warn!("tray menu failed: {e}");
-                    }
-                }
             }
         })
         .build(app)?;
-    #[cfg(target_os = "macos")]
-    detached_menu::detach(&tray)?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = tray;
     Ok(())
 }
 
 fn toggles_panel(button: MouseButton, state: MouseButtonState) -> bool {
     (button, state) == (MouseButton::Left, MouseButtonState::Up)
-}
-
-/// macOS 27 opens an attached menu on every click and never reports the click,
-/// so a left click could not open the panel. Keep the menu off the status item
-/// and attach it only while a right click shows it.
-///
-/// tray-icon 0.25.1 does the same. Remove this once Tauri is at 2.12 or later.
-#[cfg(target_os = "macos")]
-mod detached_menu {
-    use std::cell::RefCell;
-
-    use objc2::rc::Retained;
-    use objc2_app_kit::NSMenu;
-    use objc2_foundation::MainThreadMarker;
-    use tauri::tray::TrayIcon;
-
-    thread_local! {
-        /// Only touched on the main thread.
-        static MENU: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
-    }
-
-    pub fn detach(tray: &TrayIcon) -> tauri::Result<()> {
-        tray.with_inner_tray_icon(|tray| {
-            let (Some(item), Some(mtm)) = (tray.ns_status_item(), MainThreadMarker::new()) else {
-                return;
-            };
-            MENU.set(item.menu(mtm));
-            item.setMenu(None);
-        })
-    }
-
-    pub fn open(tray: &TrayIcon) -> tauri::Result<()> {
-        tray.with_inner_tray_icon(|tray| {
-            let (Some(item), Some(mtm)) = (tray.ns_status_item(), MainThreadMarker::new()) else {
-                return;
-            };
-            let Some(button) = item.button(mtm) else {
-                return;
-            };
-            item.setMenu(MENU.with_borrow(Clone::clone).as_deref());
-            // Blocks until the menu closes.
-            unsafe { button.performClick(None) };
-            item.setMenu(None);
-        })
-    }
 }
 
 fn load_icon(app: &AppHandle) -> tauri::Result<Image<'static>> {

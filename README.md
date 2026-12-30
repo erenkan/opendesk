@@ -41,7 +41,7 @@ point, the readout is off by the difference.
 
 ## Development
 
-You need Rust 1.88+, Node 20+, pnpm 10 and the
+You need Rust 1.92+, Node 20.19+ or 22.12+, pnpm 10 and the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```bash

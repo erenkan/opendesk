@@ -1,7 +1,7 @@
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::path::BaseDirectory;
-use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -12,7 +12,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit OpenDesk", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &sep, &quit])?;
 
-    TrayIconBuilder::with_id("tray")
+    let tray = TrayIconBuilder::with_id("tray")
         .icon(icon)
         .icon_as_template(true)
         .tooltip("OpenDesk")
@@ -25,16 +25,78 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
-                button_state: MouseButtonState::Up,
+                button,
+                button_state,
                 rect,
                 ..
             } = event
             {
-                toggle_popover(tray.app_handle(), Some(rect));
+                if toggles_panel(button, button_state) {
+                    toggle_popover(tray.app_handle(), Some(rect));
+                }
+                #[cfg(target_os = "macos")]
+                if (button, button_state) == (MouseButton::Right, MouseButtonState::Down) {
+                    if let Err(e) = detached_menu::open(tray) {
+                        log::warn!("tray menu failed: {e}");
+                    }
+                }
             }
         })
         .build(app)?;
+    #[cfg(target_os = "macos")]
+    detached_menu::detach(&tray)?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray;
     Ok(())
+}
+
+fn toggles_panel(button: MouseButton, state: MouseButtonState) -> bool {
+    (button, state) == (MouseButton::Left, MouseButtonState::Up)
+}
+
+/// macOS 27 opens an attached menu on every click and never reports the click,
+/// so a left click could not open the panel. Keep the menu off the status item
+/// and attach it only while a right click shows it.
+///
+/// tray-icon 0.25.1 does the same. Remove this once Tauri is at 2.12 or later.
+#[cfg(target_os = "macos")]
+mod detached_menu {
+    use std::cell::RefCell;
+
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSMenu;
+    use objc2_foundation::MainThreadMarker;
+    use tauri::tray::TrayIcon;
+
+    thread_local! {
+        /// Only touched on the main thread.
+        static MENU: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
+    }
+
+    pub fn detach(tray: &TrayIcon) -> tauri::Result<()> {
+        tray.with_inner_tray_icon(|tray| {
+            let (Some(item), Some(mtm)) = (tray.ns_status_item(), MainThreadMarker::new()) else {
+                return;
+            };
+            MENU.set(item.menu(mtm));
+            item.setMenu(None);
+        })
+    }
+
+    pub fn open(tray: &TrayIcon) -> tauri::Result<()> {
+        tray.with_inner_tray_icon(|tray| {
+            let (Some(item), Some(mtm)) = (tray.ns_status_item(), MainThreadMarker::new()) else {
+                return;
+            };
+            let Some(button) = item.button(mtm) else {
+                return;
+            };
+            item.setMenu(MENU.with_borrow(Clone::clone).as_deref());
+            // Blocks until the menu closes.
+            unsafe { button.performClick(None) };
+            item.setMenu(None);
+        })
+    }
 }
 
 fn load_icon(app: &AppHandle) -> tauri::Result<Image<'static>> {
@@ -123,4 +185,16 @@ fn place_under_tray_rect(
     let y = (iy - outer.height as f64 - 6.0).max(0.0).round() as i32;
 
     Some(TPosition::Physical(PhysicalPosition::new(x, y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_released_left_click_toggles_the_panel() {
+        assert!(toggles_panel(MouseButton::Left, MouseButtonState::Up));
+        assert!(!toggles_panel(MouseButton::Left, MouseButtonState::Down));
+        assert!(!toggles_panel(MouseButton::Right, MouseButtonState::Up));
+    }
 }

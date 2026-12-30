@@ -38,7 +38,7 @@ block2 = "0.6"
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSProcessInfo", "NSString"] }
-objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSScreen", "NSGraphics"] }
+objc2-app-kit = { version = "0.3", features = ["NSButton", "NSControl", "NSEvent", "NSGraphics", "NSMenu", "NSScreen", "NSStatusBarButton", "NSStatusItem", "NSView"] }
 objc2-user-notifications = "0.3"
 
 [profile.release]

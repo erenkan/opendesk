@@ -1,38 +1,18 @@
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification,
-} from '@tauri-apps/plugin-notification';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { IntervalPicker } from '@/components/ui/interval-picker';
 import { Toggle } from '@/components/ui/toggle';
 import { desk, type ReminderState } from '@/lib/desk';
 
 const DEFAULT_MINS = 60;
 
-const IS_MACOS =
-  typeof navigator !== 'undefined' &&
-  /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
-
-async function deliverNotification(title: string, body: string): Promise<void> {
-  // macOS: route through our objc2 / UNUserNotificationCenter command so
-  // the bundle icon attaches as a thumbnail. plugin-notification's path
-  // shows a generic gray bell on LSUIElement apps.
-  if (IS_MACOS) {
-    await desk.sendNativeNotification(title, body);
-  } else {
-    sendNotification({ title, body });
-  }
-}
-
 /**
  * Stand reminder driven entirely by the Rust-side `ReminderController`.
  *
  * Running a `setInterval` in React was unreliable: macOS throttles hidden
  * WKWebView timers to ~1 Hz or pauses them outright, so the user never got
- * nudged to stand up. The backend owns the deadline; the UI just renders
- * the progress bar from `Date.now()` vs the deadline and fires a native
- * `sendNotification` whenever the backend pings `desk://reminder-fire`.
+ * nudged to stand up. The backend owns the deadline and sends the
+ * notification; the UI just renders the progress bar from `Date.now()` vs the
+ * deadline.
  */
 export function Reminder() {
   const [state, setState] = useState<ReminderState>({
@@ -41,7 +21,6 @@ export function Reminder() {
     deadlineMs: null,
   });
   const [now, setNow] = useState(() => Date.now());
-  const permissionRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -59,31 +38,10 @@ export function Reminder() {
         if (mounted) setState(s);
       });
     });
-    const unlistenFire = desk.onReminderFire(async ({ intervalMins }) => {
-      // Ask once, lazily.
-      if (permissionRef.current == null) {
-        try {
-          const granted = await isPermissionGranted();
-          permissionRef.current = granted || (await requestPermission()) === 'granted';
-        } catch {
-          permissionRef.current = false;
-        }
-      }
-      if (permissionRef.current) {
-        const unit = intervalMins === 1 ? 'minute' : 'minutes';
-        const body = `You\u2019ve been in the same position for ${intervalMins} ${unit}. Stretch, sip water, switch postures.`;
-        deliverNotification('Time to move', body).catch(() => {
-          // Fallback to plugin path if our command fails (e.g., bundle
-          // missing on a dev hot-reload).
-          sendNotification({ title: 'Time to move', body });
-        });
-      }
-    });
     return () => {
       mounted = false;
       unlistenState.then((u) => u());
       unlistenVis.then((u) => u());
-      unlistenFire.then((u) => u());
     };
   }, []);
 

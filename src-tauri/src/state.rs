@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use btleplug::api::Peripheral as _;
+use btleplug::platform::Peripheral;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 use tokio::time;
@@ -53,6 +54,7 @@ impl AppState {
         };
 
         let mut ticker = time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip the immediate first fire
 
         let mut attempt: u32 = 0;
@@ -60,157 +62,180 @@ impl AppState {
         loop {
             ticker.tick().await;
 
-            // Short lock: probe whether we think we're Connected and
-            // snapshot the peripheral handle for an off-lock liveness check.
-            let snapshot = {
+            let (step, peripheral, session) = {
                 let ctrl = ctrl_arc.lock().await;
-                match ctrl.state() {
-                    ConnectionState::Connected { address, .. } => {
-                        ctrl.peripheral_clone().map(|p| (p, address.clone()))
-                    }
-                    _ => None,
-                }
+                let step = next_step(ctrl.state());
+                (step, ctrl.peripheral_clone(), ctrl.session())
             };
-            let Some((peripheral, last_addr)) = snapshot else {
-                attempt = 0;
-                continue;
-            };
-
-            let passive_alive =
-                match time::timeout(Duration::from_secs(3), peripheral.is_connected()).await {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(err)) => {
-                        log::warn!("watchdog: is_connected() error: {err}");
-                        false
-                    }
-                    Err(_) => {
-                        log::warn!("watchdog: is_connected() timed out on stale handle");
-                        false
-                    }
-                };
-
-            // CoreBluetooth returns a cached `true` for minutes after macOS
-            // sleep/wake drops the link, so an RSSI read acts as an active
-            // probe: a live peripheral answers in <100 ms, a stale handle
-            // either errors or hangs until our 2 s timeout.
-            let alive = if !passive_alive {
-                false
-            } else {
-                match time::timeout(Duration::from_secs(2), peripheral.read_rssi()).await {
-                    Ok(Ok(_)) => true,
-                    Ok(Err(err)) => {
-                        log::warn!("watchdog: rssi probe error, treating as stale: {err}");
-                        false
-                    }
-                    Err(_) => {
-                        log::warn!("watchdog: rssi probe timed out, treating as stale");
-                        false
+            match (step, &peripheral) {
+                (Step::Probe, Some(peripheral)) => {
+                    // Off-lock: a dead handle can take seconds to answer.
+                    if link_is_alive(peripheral).await {
+                        attempt = 0;
+                        continue;
                     }
                 }
-            };
-            if alive {
-                attempt = 0;
-                continue;
-            }
-
-            attempt = attempt.saturating_add(1);
-            log::warn!(
-                "watchdog: BLE link stale (attempt {attempt}/{MAX_RECONNECT_ATTEMPTS}), reconnecting"
-            );
-            log::debug!("watchdog: reconnect target address = {last_addr}");
-
-            // Phase A — short lock: flip state to Reconnecting + tear down
-            // the stale handle.
-            {
-                let mut ctrl = ctrl_arc.lock().await;
-                // User may have fixed it while we were probing.
-                if matches!(ctrl.state(), ConnectionState::Connected { .. }) {
+                (Step::Retry, _) => {}
+                _ => {
                     attempt = 0;
                     continue;
                 }
-                ctrl.force_stale().await;
+            }
+
+            // Phase A — short lock: drop the dead session, show progress.
+            let address = {
+                let mut ctrl = ctrl_arc.lock().await;
+                let step = next_step(ctrl.state());
+                let still_ours = match step {
+                    Step::Probe => probe_still_applies(ctrl.state(), ctrl.session(), session),
+                    Step::Retry => true,
+                    Step::Idle => false,
+                };
+                let address = ctrl.last_connected_address().map(String::from);
+                let (true, Some(address)) = (still_ours, address) else {
+                    attempt = 0;
+                    continue;
+                };
+                attempt += 1;
+                log::warn!("watchdog: link lost, reconnect {attempt}/{MAX_RECONNECT_ATTEMPTS}");
+                if step == Step::Probe {
+                    ctrl.force_stale().await;
+                }
                 ctrl.mark_reconnecting(attempt);
+                address
+            };
+
+            // If the link is half alive, the desk keeps it and never advertises,
+            // so the scan below would not find it. Let go first.
+            if let Some(old) = peripheral {
+                let _ = time::timeout(Duration::from_secs(2), old.disconnect()).await;
             }
 
             // Phase B — no lock: slow adapter scan. `disconnect()` and other
             // commands can interleave here.
-            let peripheral = match scan_for_address(&last_addr).await {
-                Ok(p) => p,
-                Err(e) => {
-                    log::warn!("watchdog: scan for {last_addr} failed: {e}");
-                    handle_reconnect_failure(&ctrl_arc, &app, &mut attempt).await;
-                    continue;
-                }
-            };
+            let scan = scan_for_address(&address).await;
 
-            // Phase C — short lock: install. Guard against the user having
-            // manually changed state during Phase B (they could have called
-            // `disconnect` or `connect_to` a different device).
-            let install_result = {
-                let mut ctrl = ctrl_arc.lock().await;
-                if !matches!(ctrl.state(), ConnectionState::Reconnecting { .. }) {
-                    log::info!(
-                        "watchdog: state changed during scan ({}), aborting install",
-                        state_log_label(ctrl.state())
-                    );
-                    attempt = 0;
-                    continue;
-                }
-                ctrl.install_peripheral(peripheral).await
+            // Phase C — lock: install, unless the user took over during B.
+            let mut ctrl = ctrl_arc.lock().await;
+            if next_step(ctrl.state()) != Step::Retry {
+                log::info!(
+                    "watchdog: state changed during scan ({}), standing down",
+                    state_log_label(ctrl.state())
+                );
+                attempt = 0;
+                continue;
+            }
+            let result = match scan {
+                Ok(peripheral) => ctrl.install_peripheral(peripheral).await,
+                Err(e) => Err(e),
             };
-
-            match install_result {
+            match result {
                 Ok(info) => {
-                    log::info!(
-                        "watchdog: reconnected to {} on attempt {attempt}",
-                        info.device
-                    );
+                    log::info!("watchdog: reconnected to {}", info.device);
                     attempt = 0;
                 }
+                Err(e) if attempt < MAX_RECONNECT_ATTEMPTS => {
+                    log::warn!("watchdog: reconnect failed: {e}");
+                    // Stay in Reconnecting so the next tick tries again.
+                    ctrl.mark_reconnecting(attempt);
+                }
                 Err(e) => {
-                    log::warn!("watchdog: install failed: {e}");
-                    handle_reconnect_failure(&ctrl_arc, &app, &mut attempt).await;
+                    log::error!("watchdog: giving up after {attempt} attempts: {e}");
+                    ctrl.force_stale().await;
+                    let _ = app.emit(
+                        EVT_ERROR,
+                        DeskErrorPayload {
+                            code: "reconnect_exhausted".into(),
+                            message: format!(
+                                "Could not reconnect after {attempt} attempts. \
+                                 Reopen the panel to try again."
+                            ),
+                            recoverable: true,
+                        },
+                    );
+                    attempt = 0;
                 }
             }
         }
     }
 }
 
-/// Common fail handler for Phase B/C — after `MAX_RECONNECT_ATTEMPTS` we
-/// park at Disconnected + emit a toast so the user knows to retry
-/// manually. Below that, we just reset to Disconnected and let the next
-/// tick drive another attempt.
-async fn handle_reconnect_failure(
-    ctrl_arc: &Arc<Mutex<BleController>>,
-    app: &AppHandle,
-    attempt: &mut u32,
-) {
-    let exhausted = *attempt >= MAX_RECONNECT_ATTEMPTS;
-    {
-        let mut ctrl = ctrl_arc.lock().await;
-        // Respect a user override that happened concurrently.
-        if matches!(ctrl.state(), ConnectionState::Connected { .. }) {
-            *attempt = 0;
-            return;
-        }
-        ctrl.force_stale().await;
+/// CoreBluetooth keeps returning a cached `is_connected() == true` for minutes
+/// after sleep/wake drops the link, so an RSSI read acts as the active check:
+/// a live desk answers in <100 ms, a stale handle errors or hangs.
+async fn link_is_alive(peripheral: &Peripheral) -> bool {
+    let connected = time::timeout(Duration::from_secs(3), peripheral.is_connected()).await;
+    if !matches!(connected, Ok(Ok(true))) {
+        log::warn!("watchdog: is_connected: {connected:?}");
+        return false;
     }
-    if exhausted {
-        log::error!(
-            "watchdog: giving up after {attempt} attempts — parking Disconnected",
-            attempt = *attempt
-        );
-        let _ = app.emit(
-            EVT_ERROR,
-            DeskErrorPayload {
-                code: "reconnect_exhausted".into(),
-                message: format!(
-                    "Could not reconnect after {} attempts. Please reconnect manually.",
-                    *attempt
-                ),
-                recoverable: true,
-            },
-        );
-        *attempt = 0;
+    // Two tries: one lost reading must not tear down a working link.
+    for _ in 0..2 {
+        let rssi = time::timeout(Duration::from_secs(2), peripheral.read_rssi()).await;
+        if matches!(rssi, Ok(Ok(_))) {
+            return true;
+        }
+        log::warn!("watchdog: rssi probe: {rssi:?}");
+    }
+    false
+}
+
+/// What the watchdog does on a tick.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Idle,
+    Probe,
+    Retry,
+}
+
+fn next_step(state: &ConnectionState) -> Step {
+    match state {
+        ConnectionState::Connected { .. } => Step::Probe,
+        ConnectionState::Reconnecting { .. } => Step::Retry,
+        _ => Step::Idle,
+    }
+}
+
+/// The liveness probe runs without the lock. Its result only counts if the
+/// session it looked at is still the current one.
+fn probe_still_applies(state: &ConnectionState, current: u64, probed: u64) -> bool {
+    matches!(state, ConnectionState::Connected { .. }) && current == probed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected() -> ConnectionState {
+        ConnectionState::Connected {
+            device: "Desk".into(),
+            address: "id".into(),
+        }
+    }
+
+    #[test]
+    fn dead_link_is_replaced_even_though_the_state_still_says_connected() {
+        assert!(probe_still_applies(&connected(), 1, 1));
+    }
+
+    #[test]
+    fn probe_is_ignored_after_a_newer_connection() {
+        assert!(!probe_still_applies(&connected(), 2, 1));
+    }
+
+    #[test]
+    fn probe_is_ignored_after_the_user_disconnects() {
+        assert!(!probe_still_applies(&ConnectionState::Disconnected, 1, 1));
+    }
+
+    #[test]
+    fn failed_reconnect_is_tried_again() {
+        let state = ConnectionState::Reconnecting { attempt: 1 };
+        assert_eq!(next_step(&state), Step::Retry);
+    }
+
+    #[test]
+    fn nothing_happens_while_disconnected() {
+        assert_eq!(next_step(&ConnectionState::Disconnected), Step::Idle);
     }
 }

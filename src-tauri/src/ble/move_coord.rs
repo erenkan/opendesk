@@ -9,8 +9,9 @@
 //! Wake/stop/settle orchestration stays in the caller (session-level
 //! responsibility) — this module only spawns and cancels the tick loops.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use btleplug::api::Characteristic;
@@ -20,12 +21,16 @@ use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{linak, write_no_response};
+use super::{linak, write_no_response, DeskError};
 use crate::events::{DeskErrorPayload, EVT_ERROR};
 
 /// Tick period between REFERENCE_INPUT setpoint writes. Going faster
 /// doesn't help and causes drops on some firmwares.
 const MOVE_TICK: Duration = Duration::from_millis(400);
+
+/// A hold ends when the UI has not confirmed it for this long, so a lost
+/// button release or a frozen webview cannot leave the desk moving.
+const HOLD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Upper bound on any single target-seeking run.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,6 +54,8 @@ const STUCK_FRAMES: u32 = 10;
 /// Sentinel value in `target_cell` meaning "no pending target".
 const NO_TARGET: u32 = u32::MAX;
 
+type HoldBeat = Arc<Mutex<time::Instant>>;
+
 enum MoveTask {
     None,
     Hold {
@@ -67,6 +74,8 @@ pub struct MoveCoordinator {
     /// loop re-reads it every tick, so `retarget()` mid-motion just stores a
     /// new value instead of tearing down the loop and redoing wake/stop.
     target_cell: Arc<AtomicU32>,
+    /// When the UI last confirmed that the button is still held.
+    hold_beat: HoldBeat,
 }
 
 impl MoveCoordinator {
@@ -74,7 +83,13 @@ impl MoveCoordinator {
         Self {
             task: MoveTask::None,
             target_cell: Arc::new(AtomicU32::new(NO_TARGET)),
+            hold_beat: Arc::new(Mutex::new(time::Instant::now())),
         }
+    }
+
+    /// Record that the user is still holding the button.
+    pub fn keep_alive(&self) {
+        *self.hold_beat.lock().unwrap() = time::Instant::now();
     }
 
     pub async fn cancel(&mut self) {
@@ -106,8 +121,9 @@ impl MoveCoordinator {
     }
 
     /// Spawn a hold-to-move loop that writes `cmd` (CMD_UP / CMD_DOWN) to
-    /// the control characteristic every `MOVE_TICK` until cancelled. On
-    /// cancel, writes CMD_STOP best-effort so the desk parks.
+    /// the control characteristic every `MOVE_TICK` until cancelled or until
+    /// `keep_alive` calls stop coming. Writes CMD_STOP best-effort at the end
+    /// so the desk parks.
     pub async fn spawn_hold(
         &mut self,
         peripheral: Peripheral,
@@ -117,22 +133,19 @@ impl MoveCoordinator {
         self.cancel().await;
         self.clear_target();
 
+        self.keep_alive();
+
         let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let handle = tokio::spawn(async move {
-            let mut ticker = time::interval(MOVE_TICK);
-            loop {
-                tokio::select! {
-                    _ = task_cancel.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if write_no_response(&peripheral, &ctrl_ch, &cmd).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = write_no_response(&peripheral, &ctrl_ch, &linak::CMD_STOP).await;
-        });
+        let write = move |data: [u8; 2]| {
+            let (peripheral, ctrl_ch) = (peripheral.clone(), ctrl_ch.clone());
+            async move { write_no_response(&peripheral, &ctrl_ch, &data).await }
+        };
+        let handle = tokio::spawn(run_hold_loop(
+            write,
+            cmd,
+            self.hold_beat.clone(),
+            cancel.clone(),
+        ));
         self.task = MoveTask::Hold { handle, cancel };
     }
 
@@ -175,6 +188,30 @@ impl MoveCoordinator {
         });
         self.task = MoveTask::Target { handle, cancel };
     }
+}
+
+async fn run_hold_loop<W, F>(write: W, cmd: [u8; 2], beat: HoldBeat, cancel: CancellationToken)
+where
+    W: Fn([u8; 2]) -> F,
+    F: Future<Output = Result<(), DeskError>>,
+{
+    let mut ticker = time::interval(MOVE_TICK);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let silent = beat.lock().unwrap().elapsed();
+                if silent > HOLD_TIMEOUT {
+                    log::warn!("hold: UI silent for {silent:?}, stopping");
+                    break;
+                }
+                if write(cmd).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = write(linak::CMD_STOP).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,5 +311,61 @@ async fn run_target_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Written = Arc<Mutex<Vec<[u8; 2]>>>;
+
+    fn start_hold(beat: &HoldBeat) -> (JoinHandle<()>, CancellationToken, Written) {
+        let written = Written::default();
+        let sink = written.clone();
+        let write = move |data: [u8; 2]| {
+            sink.lock().unwrap().push(data);
+            async { Ok(()) }
+        };
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_hold_loop(
+            write,
+            linak::CMD_UP,
+            beat.clone(),
+            cancel.clone(),
+        ));
+        (handle, cancel, written)
+    }
+
+    fn beat_now() -> HoldBeat {
+        Arc::new(Mutex::new(time::Instant::now()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_stops_the_desk_when_the_ui_goes_silent() {
+        let (handle, _cancel, written) = start_hold(&beat_now());
+
+        time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("hold loop must end on its own")
+            .unwrap();
+        assert_eq!(written.lock().unwrap().last(), Some(&linak::CMD_STOP));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_keeps_moving_while_the_ui_confirms_it() {
+        let beat = beat_now();
+        let (handle, cancel, written) = start_hold(&beat);
+
+        for _ in 0..20 {
+            time::sleep(Duration::from_millis(400)).await;
+            *beat.lock().unwrap() = time::Instant::now();
+        }
+        assert!(!handle.is_finished());
+        assert!(!written.lock().unwrap().contains(&linak::CMD_STOP));
+
+        cancel.cancel();
+        handle.await.unwrap();
+        assert_eq!(written.lock().unwrap().last(), Some(&linak::CMD_STOP));
     }
 }

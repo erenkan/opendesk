@@ -69,6 +69,12 @@ pub async fn move_down_start(state: State<'_, AppState>) -> Result<(), DeskError
 }
 
 #[tauri::command]
+pub async fn move_keepalive(state: State<'_, AppState>) -> Result<(), DeskError> {
+    state.controller.lock().await.keep_hold_alive();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn move_stop(state: State<'_, AppState>) -> Result<(), DeskError> {
     state.controller.lock().await.stop_move().await
 }
@@ -101,13 +107,4 @@ pub async fn reminder_stop(app: AppHandle, state: State<'_, AppState>) -> Result
 #[tauri::command]
 pub async fn reminder_state(state: State<'_, AppState>) -> Result<ReminderState, DeskError> {
     Ok(state.reminder.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn send_native_notification(
-    app: AppHandle,
-    title: String,
-    body: String,
-) -> Result<(), String> {
-    crate::notification::send(&app, &title, &body)
 }

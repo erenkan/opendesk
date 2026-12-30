@@ -47,13 +47,13 @@ pub fn run() {
             commands::resume_session,
             commands::move_up_start,
             commands::move_down_start,
+            commands::move_keepalive,
             commands::move_stop,
             commands::move_to,
             commands::get_status,
             commands::reminder_start,
             commands::reminder_stop,
             commands::reminder_state,
-            commands::send_native_notification,
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]

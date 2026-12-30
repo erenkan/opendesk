@@ -3,8 +3,8 @@
 //! The UI used to run a `setInterval` for this, which macOS throttles to
 //! ~1 Hz (or stalls entirely) whenever the NSPanel is hidden — so the user
 //! never got the "time to stand up" nudge. Running the loop in tokio keeps
-//! the countdown accurate regardless of popover visibility, and lets us
-//! fire a native notification when the deadline hits.
+//! the countdown accurate regardless of popover visibility. The notification
+//! is also sent from here, so it does not depend on which view is open.
 //!
 //! Frontend flow:
 //!
@@ -14,11 +14,9 @@
 //!
 //! Events:
 //!
-//! - `desk://reminder-fire` — fired each time the deadline expires.
-//!   Payload: `{ intervalMins }`. The loop auto-resets so the countdown
-//!   starts over on its own.
-//! - `desk://reminder-state` — fired on every start / stop so the UI
-//!   mirrors authoritative backend state.
+//! - `desk://reminder-state` — fired on every start / stop / deadline so the
+//!   UI mirrors authoritative backend state. The countdown starts over on its
+//!   own after each deadline.
 
 use std::sync::Arc;
 
@@ -29,7 +27,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-pub const EVT_FIRE: &str = "desk://reminder-fire";
+use crate::notification;
+
 pub const EVT_STATE: &str = "desk://reminder-state";
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +88,7 @@ impl ReminderController {
     }
 
     pub async fn start(&self, app: AppHandle, mins: u32) -> ReminderState {
+        notification::request_permission(&app);
         self.stop().await;
         let interval = Duration::from_secs(mins.max(1) as u64 * 60);
         let token = CancellationToken::new();
@@ -129,12 +129,11 @@ impl ReminderController {
                         Some(Instant::now() + Duration::from_secs(g.interval_mins as u64 * 60));
                     g.interval_mins
                 };
-                let _ = app_clone.emit(
-                    EVT_FIRE,
-                    FirePayload {
-                        interval_mins: payload_mins,
-                    },
-                );
+                if let Err(e) =
+                    notification::send(&app_clone, "Time to move", &reminder_text(payload_mins))
+                {
+                    log::warn!("reminder: {e}");
+                }
                 let state = {
                     let g = inner.lock().await;
                     Self::state_locked(&g)
@@ -171,16 +170,29 @@ impl ReminderController {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FirePayload {
-    interval_mins: u32,
-}
-
 fn unix_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn reminder_text(mins: u32) -> String {
+    let unit = if mins == 1 { "minute" } else { "minutes" };
+    format!(
+        "You\u{2019}ve been in the same position for {mins} {unit}. \
+         Stretch, sip water, switch postures."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reminder_text;
+
+    #[test]
+    fn text_names_the_interval() {
+        assert!(reminder_text(1).contains("for 1 minute."));
+        assert!(reminder_text(45).contains("for 45 minutes."));
+    }
 }

@@ -9,18 +9,23 @@ use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::StreamExt;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tokio::task::JoinHandle;
 use tokio::time;
-use tokio_util::sync::CancellationToken;
 
 use crate::events::{
     ConnectionUpdate, DeskErrorPayload, HeightUpdate, EVT_CONNECTION, EVT_ERROR, EVT_HEIGHT,
 };
 
+use super::listener::Listener;
 use super::move_coord::MoveCoordinator;
 use super::{linak, write_no_response, DeskError};
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+/// CoreBluetooth never gives up on a connect by itself, and we hold the
+/// controller lock while waiting.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A cached handle either connects fast or is stale.
+const CACHED_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PERMISSION_SILENT_WINDOW: Duration = Duration::from_secs(10);
 const NOTIFY_EMIT_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -71,8 +76,10 @@ pub struct BleController {
     char_refinput: Option<Characteristic>,
     char_position: Option<Characteristic>,
     state: ConnectionState,
-    notify_task: Option<JoinHandle<()>>,
-    notify_cancel: Option<CancellationToken>,
+    listener: Listener,
+    /// Goes up with every connection. Lets the watchdog tell whether the
+    /// session it probed is still the current one.
+    session: u64,
     move_coord: MoveCoordinator,
     last_cm_bits: Arc<AtomicU32>,
     last_speed: Arc<std::sync::atomic::AtomicI32>,
@@ -95,8 +102,8 @@ impl BleController {
             char_refinput: None,
             char_position: None,
             state: ConnectionState::Disconnected,
-            notify_task: None,
-            notify_cancel: None,
+            listener: Listener::default(),
+            session: 0,
             move_coord: MoveCoordinator::new(),
             last_cm_bits: Arc::new(AtomicU32::new(0)),
             last_speed: Arc::new(std::sync::atomic::AtomicI32::new(0)),
@@ -107,6 +114,10 @@ impl BleController {
 
     pub fn last_connected_address(&self) -> Option<&str> {
         self.last_connected_address.as_deref()
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session
     }
 
     pub fn state(&self) -> &ConnectionState {
@@ -144,18 +155,23 @@ impl BleController {
             self.set_state(ConnectionState::Scanning);
         }
 
-        let manager = Manager::new().await?;
-        let adapter = manager
-            .adapters()
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(DeskError::NoAdapter)?;
+        let result = self.list_devices(duration_ms).await;
 
+        // Only clear the spinner if we were the ones who set it. Leave
+        // Connected alone so a rescan from the picker doesn't wipe it.
+        if !was_connected && matches!(self.state, ConnectionState::Scanning) {
+            self.set_state(ConnectionState::Disconnected);
+        }
+        result
+    }
+
+    async fn list_devices(&mut self, duration_ms: u64) -> Result<Vec<DeviceInfo>, DeskError> {
+        let adapter = first_adapter().await?;
         adapter.start_scan(ScanFilter::default()).await?;
         time::sleep(Duration::from_millis(duration_ms.max(500))).await;
-        let peripherals = adapter.peripherals().await?;
+        let peripherals = adapter.peripherals().await;
         let _ = adapter.stop_scan().await;
+        let peripherals = peripherals?;
 
         self.scan_cache.clear();
         let mut out = Vec::with_capacity(peripherals.len());
@@ -178,12 +194,6 @@ impl BleController {
                 address: id,
             });
         }
-
-        // Only clear the spinner if we were the ones who set it. Leave
-        // Connected alone so a rescan from the picker doesn't wipe it.
-        if !was_connected && matches!(self.state, ConnectionState::Scanning) {
-            self.set_state(ConnectionState::Disconnected);
-        }
         Ok(out)
     }
 
@@ -197,17 +207,14 @@ impl BleController {
         // release logs.
         if let Some(peripheral) = self.scan_cache.get(&address).cloned() {
             log::debug!("connect_to: trying cached handle for {address}");
-            match time::timeout(Duration::from_secs(6), self.complete_connection(peripheral)).await
+            match self
+                .complete_connection(peripheral, CACHED_CONNECT_TIMEOUT)
+                .await
             {
-                Ok(result) => return result,
-                Err(_) => {
-                    log::warn!(
-                        "connect_to: cached handle timed out, dropping cache and rescanning"
-                    );
-                    self.scan_cache.remove(&address);
-                    // Make sure we don't leave the controller in Connecting.
-                    self.set_state(ConnectionState::Disconnected);
+                Err(DeskError::ConnectTimeout) => {
+                    log::warn!("connect_to: cached handle timed out, rescanning");
                 }
+                result => return result,
             }
         }
 
@@ -225,7 +232,7 @@ impl BleController {
         // Cache the fresh handle so the next call (likely the resume after
         // panel hide) has a hot path.
         self.scan_cache.insert(address.clone(), peripheral.clone());
-        self.complete_connection(peripheral).await
+        self.complete_connection(peripheral, CONNECT_TIMEOUT).await
     }
 
     /// Watchdog entry point. Installs a peripheral that was scanned off-lock
@@ -237,31 +244,60 @@ impl BleController {
         &mut self,
         peripheral: Peripheral,
     ) -> Result<DeviceInfo, DeskError> {
-        self.complete_connection(peripheral).await
+        self.complete_connection(peripheral, CONNECT_TIMEOUT).await
     }
 
     pub async fn scan_and_connect(&mut self) -> Result<DeviceInfo, DeskError> {
         self.set_state(ConnectionState::Scanning);
-
-        let manager = Manager::new().await?;
-        let adapter = manager
-            .adapters()
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(DeskError::NoAdapter)?;
-
-        adapter.start_scan(ScanFilter::default()).await?;
-        let peripheral = self.find_desk(&adapter).await?;
-        let _ = adapter.stop_scan().await;
-
-        self.complete_connection(peripheral).await
+        match self.scan_for_desk().await {
+            Ok(peripheral) => self.complete_connection(peripheral, CONNECT_TIMEOUT).await,
+            Err(e) => {
+                self.set_state(ConnectionState::Disconnected);
+                Err(e)
+            }
+        }
     }
 
+    async fn scan_for_desk(&mut self) -> Result<Peripheral, DeskError> {
+        let adapter = first_adapter().await?;
+        adapter.start_scan(ScanFilter::default()).await?;
+        let found = self.find_desk(&adapter).await;
+        let _ = adapter.stop_scan().await;
+        found
+    }
+
+    /// Connect to `peripheral`. On failure nothing stays half open: the link
+    /// is dropped and the state goes back to `Disconnected`.
     async fn complete_connection(
         &mut self,
         peripheral: Peripheral,
+        limit: Duration,
     ) -> Result<DeviceInfo, DeskError> {
+        self.release_previous(&peripheral).await;
+
+        let result = time::timeout(limit, self.open_session(peripheral.clone()))
+            .await
+            .unwrap_or(Err(DeskError::ConnectTimeout));
+        if let Err(e) = &result {
+            log::warn!("connect failed: {e}");
+            let _ = time::timeout(DISCONNECT_TIMEOUT, peripheral.disconnect()).await;
+            self.teardown_session(/* attempt_disconnect */ false).await;
+        }
+        result
+    }
+
+    /// Let go of the current session before `next` takes over.
+    async fn release_previous(&mut self, next: &Peripheral) {
+        self.move_coord.cancel().await;
+        self.listener.stop().await;
+        if let Some(old) = self.peripheral.take() {
+            if old.id() != next.id() {
+                let _ = time::timeout(DISCONNECT_TIMEOUT, old.disconnect()).await;
+            }
+        }
+    }
+
+    async fn open_session(&mut self, peripheral: Peripheral) -> Result<DeviceInfo, DeskError> {
         let local_name = peripheral
             .properties()
             .await?
@@ -314,6 +350,7 @@ impl BleController {
             address: address.clone(),
         });
         self.last_connected_address = Some(address.clone());
+        self.session += 1;
 
         Ok(DeviceInfo {
             device: local_name,
@@ -321,7 +358,10 @@ impl BleController {
         })
     }
 
+    /// Disconnect because the user asked for it. Forgets the desk, so nothing
+    /// reconnects until the user picks it again.
     pub async fn disconnect(&mut self) -> Result<(), DeskError> {
+        self.last_connected_address = None;
         self.teardown_session(/* attempt_disconnect */ true).await;
         Ok(())
     }
@@ -356,12 +396,7 @@ impl BleController {
             return Ok(());
         };
         self.move_coord.cancel().await;
-        if let Some(tok) = self.notify_cancel.take() {
-            tok.cancel();
-        }
-        if let Some(task) = self.notify_task.take() {
-            let _ = task.await;
-        }
+        self.listener.stop().await;
         if let Some(ch) = self.char_position.clone() {
             let _ = peripheral.unsubscribe(&ch).await;
         }
@@ -369,9 +404,10 @@ impl BleController {
     }
 
     /// Resume a paused session: re-subscribe to position notifications so
-    /// the UI gets live telemetry again. No-op if we're fully disconnected.
+    /// the UI gets live telemetry again. No-op if we're fully disconnected or
+    /// were never paused.
     pub async fn resume_session(&mut self) -> Result<(), DeskError> {
-        if self.peripheral.is_none() {
+        if self.peripheral.is_none() || self.listener.is_running() {
             return Ok(());
         }
         self.subscribe_position().await
@@ -391,6 +427,11 @@ impl BleController {
 
         self.move_coord.spawn_hold(peripheral, ctrl_ch, cmd).await;
         Ok(())
+    }
+
+    /// The UI calls this while the button is down. See `HOLD_TIMEOUT`.
+    pub fn keep_hold_alive(&self) {
+        self.move_coord.keep_alive();
     }
 
     pub async fn stop_move(&mut self) -> Result<(), DeskError> {
@@ -479,15 +520,10 @@ impl BleController {
     /// the controller at `Disconnected`.
     async fn teardown_session(&mut self, attempt_disconnect: bool) {
         self.move_coord.cancel().await;
-        if let Some(tok) = self.notify_cancel.take() {
-            tok.cancel();
-        }
-        if let Some(task) = self.notify_task.take() {
-            let _ = task.await;
-        }
+        self.listener.stop().await;
         if let Some(p) = self.peripheral.take() {
             if attempt_disconnect {
-                let _ = p.disconnect().await;
+                let _ = time::timeout(DISCONNECT_TIMEOUT, p.disconnect()).await;
             }
         }
         self.char_control = None;
@@ -580,10 +616,8 @@ impl BleController {
         let app = self.app.clone();
         let last_cm = self.last_cm_bits.clone();
         let last_speed = self.last_speed.clone();
-        let token = CancellationToken::new();
-        let task_token = token.clone();
 
-        let task = tokio::spawn(async move {
+        self.listener.start(|cancel| async move {
             let mut last_emit = time::Instant::now()
                 .checked_sub(NOTIFY_EMIT_INTERVAL)
                 .unwrap_or_else(time::Instant::now);
@@ -591,7 +625,7 @@ impl BleController {
             let mut first = true;
             loop {
                 tokio::select! {
-                    _ = task_token.cancelled() => break,
+                    _ = cancel.cancelled() => break,
                     next = stream.next() => {
                         let Some(n) = next else { break; };
                         if n.uuid == linak::CHAR_CONTROL_ERROR {
@@ -644,9 +678,7 @@ impl BleController {
                     }
                 }
             }
-        });
-        self.notify_task = Some(task);
-        self.notify_cancel = Some(token);
+        }).await;
         Ok(())
     }
 
@@ -733,19 +765,18 @@ fn is_direction_reversal(current_cm: f32, current_speed: i16, target_cm: f32) ->
     (moving_up && target_below) || (moving_down && target_above)
 }
 
+async fn first_adapter() -> Result<Adapter, DeskError> {
+    let manager = Manager::new().await?;
+    let adapters = manager.adapters().await?;
+    adapters.into_iter().next().ok_or(DeskError::NoAdapter)
+}
+
 /// Adapter-level scan for a specific peripheral id. Free function (no
 /// `&self`) so the watchdog can run it without holding the controller
 /// mutex — commands like `disconnect` stay responsive during the ~6 s
 /// scan window. Caller owns transitioning the state machine.
 pub(crate) async fn scan_for_address(address: &str) -> Result<Peripheral, DeskError> {
-    let manager = Manager::new().await?;
-    let adapter = manager
-        .adapters()
-        .await?
-        .into_iter()
-        .next()
-        .ok_or(DeskError::NoAdapter)?;
-
+    let adapter = first_adapter().await?;
     adapter.start_scan(ScanFilter::default()).await?;
 
     let deadline = time::Instant::now() + Duration::from_secs(6);

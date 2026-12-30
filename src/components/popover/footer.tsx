@@ -1,16 +1,18 @@
 import { Settings } from 'lucide-react';
 import { useState } from 'react';
 import { cn } from '@/lib/cn';
-import type { ConnectionUpdate } from '@/lib/desk';
+import type { ConnectionUpdate, DeviceInfo } from '@/lib/desk';
 import { DevicePicker } from './device-picker';
 
 type Props = {
   connection: ConnectionUpdate;
+  onScan: () => Promise<DeviceInfo[]>;
+  onConnect: (address: string) => Promise<boolean>;
   onDisconnect: () => void;
   onSettings: () => void;
 };
 
-export function Footer({ connection, onDisconnect, onSettings }: Props) {
+export function Footer({ connection, onScan, onConnect, onDisconnect, onSettings }: Props) {
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const connected = connection.state === 'connected';
@@ -31,7 +33,9 @@ export function Footer({ connection, onDisconnect, onSettings }: Props) {
 
   return (
     <>
-      {pickerOpen && <DevicePicker onPicked={() => setPickerOpen(false)} />}
+      {pickerOpen && (
+        <DevicePicker onScan={onScan} onConnect={onConnect} onPicked={() => setPickerOpen(false)} />
+      )}
 
       <div className="flex shrink-0 items-center gap-1 border-t border-divider bg-footer-bg px-3 pb-2.5 pt-2">
         <button
@@ -59,7 +63,7 @@ export function Footer({ connection, onDisconnect, onSettings }: Props) {
           <span className="text-[10px] text-text-faint">{pickerOpen ? '▾' : '▸'}</span>
         </button>
         <div className="flex-1" />
-        {connected && (
+        {(connected || connection.state === 'reconnecting') && (
           <button
             type="button"
             onClick={onDisconnect}

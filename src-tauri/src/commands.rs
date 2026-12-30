@@ -38,6 +38,13 @@ pub async fn connect_device(
     state.controller.lock().await.connect_to(address).await
 }
 
+/// Connect to the saved desk. Returns at once; the desk may take minutes.
+#[tauri::command]
+pub async fn auto_connect(state: State<'_, AppState>, address: String) -> Result<(), DeskError> {
+    state.auto_connect(address).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn disconnect_desk(state: State<'_, AppState>) -> Result<(), DeskError> {
     state.controller.lock().await.disconnect().await
@@ -66,6 +73,12 @@ pub async fn move_down_start(state: State<'_, AppState>) -> Result<(), DeskError
         .await
         .start_move(MoveDir::Down)
         .await
+}
+
+#[tauri::command]
+pub async fn move_keepalive(state: State<'_, AppState>) -> Result<(), DeskError> {
+    state.controller.lock().await.keep_hold_alive();
+    Ok(())
 }
 
 #[tauri::command]
@@ -101,13 +114,4 @@ pub async fn reminder_stop(app: AppHandle, state: State<'_, AppState>) -> Result
 #[tauri::command]
 pub async fn reminder_state(state: State<'_, AppState>) -> Result<ReminderState, DeskError> {
     Ok(state.reminder.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn send_native_notification(
-    app: AppHandle,
-    title: String,
-    body: String,
-) -> Result<(), String> {
-    crate::notification::send(&app, &title, &body)
 }

@@ -42,18 +42,19 @@ pub fn run() {
             commands::scan_and_connect,
             commands::scan_devices,
             commands::connect_device,
+            commands::auto_connect,
             commands::disconnect_desk,
             commands::pause_session,
             commands::resume_session,
             commands::move_up_start,
             commands::move_down_start,
+            commands::move_keepalive,
             commands::move_stop,
             commands::move_to,
             commands::get_status,
             commands::reminder_start,
             commands::reminder_stop,
             commands::reminder_state,
-            commands::send_native_notification,
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]

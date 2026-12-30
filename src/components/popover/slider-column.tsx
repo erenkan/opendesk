@@ -4,6 +4,9 @@ import { cn } from '@/lib/cn';
 import { MAX_H, MIN_H } from '@/lib/constants';
 import { desk } from '@/lib/desk';
 
+/** Must stay well below the backend's HOLD_TIMEOUT (1.5 s). */
+const KEEPALIVE_MS = 400;
+
 type Props = {
   heightCm: number;
   disabled: boolean;
@@ -18,16 +21,22 @@ type Props = {
  */
 export function SliderColumn({ heightCm, disabled, moving, onManualMove }: Props) {
   const holding = useRef<'up' | 'down' | null>(null);
+  const keepalive = useRef<number | undefined>(undefined);
 
   const start = (dir: 'up' | 'down') => {
     if (disabled || holding.current === dir) return;
     holding.current = dir;
     onManualMove?.();
     (dir === 'up' ? desk.moveUpStart() : desk.moveDownStart()).catch(() => {});
+    window.clearInterval(keepalive.current);
+    keepalive.current = window.setInterval(() => {
+      desk.moveKeepalive().catch(() => {});
+    }, KEEPALIVE_MS);
   };
   const stop = () => {
     if (!holding.current) return;
     holding.current = null;
+    window.clearInterval(keepalive.current);
     desk.moveStop().catch(() => {});
   };
 
@@ -35,7 +44,12 @@ export function SliderColumn({ heightCm, disabled, moving, onManualMove }: Props
     const onUp = () => stop();
     window.addEventListener('mouseup', onUp);
     window.addEventListener('mouseleave', onUp);
+    const unlistenVis = desk.onPanelVisibility((visible) => {
+      if (!visible) stop();
+    });
     return () => {
+      stop();
+      unlistenVis.then((u) => u());
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('mouseleave', onUp);
     };

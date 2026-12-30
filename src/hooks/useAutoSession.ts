@@ -49,15 +49,15 @@ export function useAutoSession(connection: ConnectionUpdate) {
         desk.resumeSession().catch(() => {});
         return;
       }
-      // Otherwise: cold boot / previous disconnect. Try to reconnect to the
-      // last device so the user doesn't have to pick it again.
+      // The backend is already scanning or reconnecting.
+      if (cur.state !== 'disconnected') return;
+      // Cold boot or lost link. Try the last desk so the user doesn't have to
+      // pick it again. Keep it on failure: the desk may just be off.
       const raw = localStorage.getItem(LAST_DEVICE_KEY);
       if (!raw) return;
       try {
         const last = JSON.parse(raw) as LastDevice;
-        desk.connectDevice(last.address).catch(() => {
-          localStorage.removeItem(LAST_DEVICE_KEY);
-        });
+        desk.autoConnect(last.address).catch(() => {});
       } catch {
         localStorage.removeItem(LAST_DEVICE_KEY);
       }

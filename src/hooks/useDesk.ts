@@ -1,13 +1,23 @@
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clampCm } from '../lib/constants';
-import { type ConnectionUpdate, type DeskError, desk, type HeightUpdate } from '../lib/desk';
+import {
+  type ConnectionUpdate,
+  type DeskError,
+  type DeviceInfo,
+  desk,
+  type HeightUpdate,
+  LAST_DEVICE_KEY,
+} from '../lib/desk';
 
 export type UseDesk = {
   connection: ConnectionUpdate;
   height: HeightUpdate | null;
   error: DeskError | null;
   connect: () => Promise<void>;
+  scanDevices: () => Promise<DeviceInfo[]>;
+  /** Resolves to false if the connection failed. */
+  connectDevice: (address: string) => Promise<boolean>;
   disconnect: () => Promise<void>;
   startUp: () => Promise<void>;
   startDown: () => Promise<void>;
@@ -34,7 +44,9 @@ export function useDesk(): UseDesk {
 
     Promise.all([
       desk.onConnection((c) => {
-        if (!cancelled) setConnection(c);
+        if (cancelled) return;
+        setConnection(c);
+        if (c.state === 'connected') setError(null);
       }),
       desk.onHeight((h) => {
         if (!cancelled) setHeight(h);
@@ -79,7 +91,13 @@ export function useDesk(): UseDesk {
     height,
     error,
     connect: () => run(() => desk.scanAndConnect()).then(() => undefined),
-    disconnect: () => run(() => desk.disconnect()).then(() => undefined),
+    scanDevices: () => run(() => desk.scanDevices(5000)).then((list) => list ?? []),
+    connectDevice: (address) => run(() => desk.connectDevice(address)).then((d) => d != null),
+    disconnect: () => {
+      // Forget the desk, otherwise reopening the panel connects again.
+      localStorage.removeItem(LAST_DEVICE_KEY);
+      return run(() => desk.disconnect()).then(() => undefined);
+    },
     startUp: () => run(() => desk.moveUpStart()).then(() => undefined),
     startDown: () => run(() => desk.moveDownStart()).then(() => undefined),
     stop: () => run(() => desk.moveStop()).then(() => undefined),

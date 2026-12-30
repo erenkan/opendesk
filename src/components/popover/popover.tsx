@@ -99,6 +99,8 @@ export function Popover({ themeMode, setThemeMode, accent, setAccent, unit, setU
 
           <Footer
             connection={d.connection}
+            onScan={d.scanDevices}
+            onConnect={d.connectDevice}
             onDisconnect={d.disconnect}
             onSettings={() => setView('settings')}
           />

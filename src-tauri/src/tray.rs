@@ -1,7 +1,7 @@
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::path::BaseDirectory;
-use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -13,8 +13,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show, &sep, &quit])?;
 
     TrayIconBuilder::with_id("tray")
-        .icon(icon)
-        .icon_as_template(true)
+        .icon_templated(icon)
         .tooltip("OpenDesk")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -25,16 +24,23 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
-                button_state: MouseButtonState::Up,
+                button,
+                button_state,
                 rect,
                 ..
             } = event
             {
-                toggle_popover(tray.app_handle(), Some(rect));
+                if toggles_panel(button, button_state) {
+                    toggle_popover(tray.app_handle(), Some(rect));
+                }
             }
         })
         .build(app)?;
     Ok(())
+}
+
+fn toggles_panel(button: MouseButton, state: MouseButtonState) -> bool {
+    (button, state) == (MouseButton::Left, MouseButtonState::Up)
 }
 
 fn load_icon(app: &AppHandle) -> tauri::Result<Image<'static>> {
@@ -123,4 +129,16 @@ fn place_under_tray_rect(
     let y = (iy - outer.height as f64 - 6.0).max(0.0).round() as i32;
 
     Some(TPosition::Physical(PhysicalPosition::new(x, y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_released_left_click_toggles_the_panel() {
+        assert!(toggles_panel(MouseButton::Left, MouseButtonState::Up));
+        assert!(!toggles_panel(MouseButton::Left, MouseButtonState::Down));
+        assert!(!toggles_panel(MouseButton::Right, MouseButtonState::Up));
+    }
 }

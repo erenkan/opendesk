@@ -2,15 +2,15 @@
 //!
 //! Native Swift BLE apps (DeskControl, idasen-controller-mac) rely on
 //! `centralManagerDidUpdateState` for sleep/wake recovery rather than polling
-//! `is_connected()`. btleplug 0.12 exposes the same signal via
+//! `is_connected()`. btleplug exposes the same signal via
 //! `CentralEvent::StateUpdate`, so we subscribe to a long-lived `Adapter`
 //! stream and react to transitions:
 //!
 //! * `PoweredOff` / `Unknown` → drop peripheral refs (they become invalid the
 //!   moment CoreBluetooth powers down; any later `connect()` on a cached
 //!   handle silently misfires).
-//! * `PoweredOn` → if we had a previous connection, rescan for that address
-//!   and reinstall. Gives transparent recovery without a process relaunch.
+//! * `PoweredOn` → if we had a previous connection, let the watchdog wait for
+//!   that desk again. Gives transparent recovery without a process relaunch.
 //!
 //! The polling watchdog in `state.rs` stays on as a fallback for the cases
 //! where `StateUpdate` doesn't fire (CoreBluetooth XPC can silently stall),
@@ -86,10 +86,7 @@ async fn force_stale_if_connected(app: &AppHandle) {
 
 async fn try_reconnect(app: &AppHandle) {
     let state = app.state::<AppState>();
-
-    // Grab the last known address off the lock, then try `connect_to` which
-    // handles its own scan + complete_connection pipeline.
-    let target = {
+    let address = {
         let ctrl = state.controller.lock().await;
         match ctrl.state() {
             // Already connected — nothing to do (spurious re-powered event).
@@ -97,13 +94,8 @@ async fn try_reconnect(app: &AppHandle) {
             _ => ctrl.last_connected_address().map(String::from),
         }
     };
-    let Some(address) = target else {
-        return;
-    };
-
-    log::info!("state_observer: adapter on — reconnecting to {address}");
-    let mut ctrl = state.controller.lock().await;
-    if let Err(e) = ctrl.connect_to(address).await {
-        log::warn!("state_observer: reconnect failed: {e}");
+    if let Some(address) = address {
+        log::info!("state_observer: adapter on — reconnecting");
+        state.auto_connect(address).await;
     }
 }

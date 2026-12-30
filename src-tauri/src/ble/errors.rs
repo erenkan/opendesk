@@ -16,6 +16,9 @@ pub enum DeskError {
     #[error("not connected to a desk")]
     NotConnected,
 
+    #[error("the desk did not answer in time")]
+    ConnectTimeout,
+
     #[error("required characteristic missing ({0})")]
     MissingCharacteristic(&'static str),
 
@@ -43,6 +46,7 @@ impl DeskError {
             DeskError::PermissionDenied => "permission_denied",
             DeskError::NotFound => "not_found",
             DeskError::NotConnected => "not_connected",
+            DeskError::ConnectTimeout => "connect_timeout",
             DeskError::MissingCharacteristic(_) => "missing_characteristic",
             DeskError::InvalidHeight(_) => "invalid_height",
             DeskError::MoveTimeout => "move_timeout",

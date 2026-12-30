@@ -1,23 +1,21 @@
 import { useEffect, useState } from 'react';
-import { type DeviceInfo, desk } from '@/lib/desk';
+import type { DeviceInfo } from '@/lib/desk';
 
 type Props = {
+  onScan: () => Promise<DeviceInfo[]>;
+  onConnect: (address: string) => Promise<boolean>;
   onPicked: () => void;
 };
 
-export function DevicePicker({ onPicked }: Props) {
+export function DevicePicker({ onScan, onConnect, onPicked }: Props) {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [scanning, setScanning] = useState(false);
 
   async function scan() {
     setScanning(true);
     setDevices([]);
-    try {
-      const list = await desk.scanDevices(5000);
-      setDevices(list);
-    } finally {
-      setScanning(false);
-    }
+    setDevices(await onScan());
+    setScanning(false);
   }
 
   useEffect(() => {
@@ -25,12 +23,7 @@ export function DevicePicker({ onPicked }: Props) {
   }, []);
 
   async function pick(address: string) {
-    try {
-      await desk.connectDevice(address);
-      onPicked();
-    } catch {
-      // Error surfaces via useDesk subscription.
-    }
+    if (await onConnect(address)) onPicked();
   }
 
   return (

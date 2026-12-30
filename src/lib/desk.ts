@@ -18,16 +18,7 @@ export type ConnectionUpdate =
   | { state: 'reconnecting'; attempt: number };
 
 export type DeskError = {
-  code:
-    | 'no_adapter'
-    | 'permission_denied'
-    | 'not_found'
-    | 'not_connected'
-    | 'missing_characteristic'
-    | 'invalid_height'
-    | 'move_timeout'
-    | 'btleplug'
-    | 'io';
+  code: string;
   message: string;
   recoverable: boolean;
 };
@@ -46,27 +37,28 @@ export type ReminderState = {
   deadlineMs: number | null;
 };
 
-export type ReminderFirePayload = { intervalMins: number };
-
 const EVT = {
   height: 'desk://height',
   connection: 'desk://connection',
   error: 'desk://error',
   panelVisibility: 'desk://panel-visibility',
   reminderState: 'desk://reminder-state',
-  reminderFire: 'desk://reminder-fire',
 } as const;
 
 export const desk = {
   scanAndConnect: () => invoke<DeviceInfo>('scan_and_connect'),
   scanDevices: (durationMs = 4000) => invoke<DeviceInfo[]>('scan_devices', { durationMs }),
   connectDevice: (address: string) => invoke<DeviceInfo>('connect_device', { address }),
+  /** Waits in the background until the desk shows up. */
+  autoConnect: (address: string) => invoke<void>('auto_connect', { address }),
   disconnect: () => invoke<void>('disconnect_desk'),
   pauseSession: () => invoke<void>('pause_session'),
   resumeSession: () => invoke<void>('resume_session'),
 
   moveUpStart: () => invoke<void>('move_up_start'),
   moveDownStart: () => invoke<void>('move_down_start'),
+  /** Call while the button is down. The desk stops ~1.5 s after the last call. */
+  moveKeepalive: () => invoke<void>('move_keepalive'),
   moveStop: () => invoke<void>('move_stop'),
   moveTo: (heightCm: number) => invoke<void>('move_to', { heightCm }),
 
@@ -89,21 +81,8 @@ export const desk = {
   reminderStop: () => invoke<void>('reminder_stop'),
   reminderState: () => invoke<ReminderState>('reminder_state'),
 
-  /**
-   * macOS-only delivery path that bypasses `tauri-plugin-notification`'s
-   * deprecated `NSUserNotification` chain. Lets us attach our own bundle
-   * icon, which `mac-notification-sys` can't pick up on LSUIElement apps.
-   * No-op on non-macOS — caller should fall back to `sendNotification`
-   * from `@tauri-apps/plugin-notification`.
-   */
-  sendNativeNotification: (title: string, body: string) =>
-    invoke<void>('send_native_notification', { title, body }),
-
   onReminderState(cb: (s: ReminderState) => void): Promise<UnlistenFn> {
     return listen<ReminderState>(EVT.reminderState, (e) => cb(e.payload));
-  },
-  onReminderFire(cb: (p: ReminderFirePayload) => void): Promise<UnlistenFn> {
-    return listen<ReminderFirePayload>(EVT.reminderFire, (e) => cb(e.payload));
   },
 };
 

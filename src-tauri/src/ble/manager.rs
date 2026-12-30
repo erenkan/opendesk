@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use btleplug::api::RetrievePeripheralsOptions;
 use btleplug::api::{
     Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
@@ -150,17 +152,19 @@ impl BleController {
     /// rescanning from the device picker used to downgrade Connected →
     /// Scanning → Disconnected, stranding the live notification stream with
     /// a "Not connected" badge.
+    ///
+    /// Also leaves `Reconnecting` alone, so opening the picker does not cancel
+    /// waiting for the desk.
     pub async fn scan_devices(&mut self, duration_ms: u64) -> Result<Vec<DeviceInfo>, DeskError> {
-        let was_connected = matches!(self.state, ConnectionState::Connected { .. });
-        if !was_connected {
+        let was_idle = matches!(self.state, ConnectionState::Disconnected);
+        if was_idle {
             self.set_state(ConnectionState::Scanning);
         }
 
         let result = self.list_devices(duration_ms).await;
 
-        // Only clear the spinner if we were the ones who set it. Leave
-        // Connected alone so a rescan from the picker doesn't wipe it.
-        if !was_connected && matches!(self.state, ConnectionState::Scanning) {
+        // Only clear the spinner if we were the ones who set it.
+        if was_idle && matches!(self.state, ConnectionState::Scanning) {
             self.set_state(ConnectionState::Disconnected);
         }
         result
@@ -371,6 +375,14 @@ impl BleController {
     /// (the watchdog calls `is_connected()` on it without holding the mutex).
     pub fn peripheral_clone(&self) -> Option<Peripheral> {
         self.peripheral.clone()
+    }
+
+    /// Hand a desk we know to the watchdog, which waits until it shows up.
+    pub fn wait_for(&mut self, address: String) {
+        if matches!(self.state, ConnectionState::Disconnected) {
+            self.last_connected_address = Some(address);
+            self.mark_reconnecting(1);
+        }
     }
 
     /// Emits `Reconnecting { attempt }` so the UI can render a reconnect
@@ -770,6 +782,29 @@ async fn first_adapter() -> Result<Adapter, DeskError> {
     let manager = Manager::new().await?;
     let adapters = manager.adapters().await?;
     adapters.into_iter().next().ok_or(DeskError::NoAdapter)
+}
+
+/// Handle for a desk we connected to before. macOS remembers it, so this works
+/// while the desk is silent. Other systems have to find it first.
+pub(crate) async fn known_desk(address: &str) -> Result<Peripheral, DeskError> {
+    #[cfg(target_os = "macos")]
+    if let Some(peripheral) = remembered_desk(address).await? {
+        return Ok(peripheral);
+    }
+    scan_for_address(address).await
+}
+
+#[cfg(target_os = "macos")]
+async fn remembered_desk(address: &str) -> Result<Option<Peripheral>, DeskError> {
+    let Ok(id) = address.parse::<uuid::Uuid>() else {
+        return Ok(None);
+    };
+    let options = RetrievePeripheralsOptions {
+        identifiers: Some(vec![id.into()]),
+        services: None,
+    };
+    let found = first_adapter().await?.retrieve_peripherals(options).await?;
+    Ok(found.into_iter().next())
 }
 
 /// Adapter-level scan for a specific peripheral id. Free function (no

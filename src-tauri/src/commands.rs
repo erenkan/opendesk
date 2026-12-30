@@ -38,6 +38,13 @@ pub async fn connect_device(
     state.controller.lock().await.connect_to(address).await
 }
 
+/// Connect to the saved desk. Returns at once; the desk may take minutes.
+#[tauri::command]
+pub async fn auto_connect(state: State<'_, AppState>, address: String) -> Result<(), DeskError> {
+    state.auto_connect(address).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn disconnect_desk(state: State<'_, AppState>) -> Result<(), DeskError> {
     state.controller.lock().await.disconnect().await

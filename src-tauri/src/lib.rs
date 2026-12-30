@@ -42,6 +42,7 @@ pub fn run() {
             commands::scan_and_connect,
             commands::scan_devices,
             commands::connect_device,
+            commands::auto_connect,
             commands::disconnect_desk,
             commands::pause_session,
             commands::resume_session,

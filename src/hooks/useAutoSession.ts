@@ -57,7 +57,7 @@ export function useAutoSession(connection: ConnectionUpdate) {
       if (!raw) return;
       try {
         const last = JSON.parse(raw) as LastDevice;
-        desk.connectDevice(last.address).catch(() => {});
+        desk.autoConnect(last.address).catch(() => {});
       } catch {
         localStorage.removeItem(LAST_DEVICE_KEY);
       }

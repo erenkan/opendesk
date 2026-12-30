@@ -44,7 +44,9 @@ export function useDesk(): UseDesk {
 
     Promise.all([
       desk.onConnection((c) => {
-        if (!cancelled) setConnection(c);
+        if (cancelled) return;
+        setConnection(c);
+        if (c.state === 'connected') setError(null);
       }),
       desk.onHeight((h) => {
         if (!cancelled) setHeight(h);

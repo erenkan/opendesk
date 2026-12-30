@@ -1,24 +1,30 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time;
 
-use crate::ble::manager::{scan_for_address, state_log_label, ConnectionState};
+use crate::ble::errors::DeskError;
+use crate::ble::manager::{known_desk, state_log_label, ConnectionState};
 use crate::ble::BleController;
 use crate::events::{DeskErrorPayload, EVT_ERROR};
 use crate::reminder::ReminderController;
 
-/// How many back-to-back reconnect attempts the watchdog makes before
-/// giving up and parking at `Disconnected` until the user reconnects
-/// manually.
+/// How many connections in a row may fail before the watchdog gives up. Waiting
+/// for a silent desk is not a failure.
 const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(60);
+/// When to tell the user about the Bluetooth button on the desk.
+const HINT_AFTER: Duration = Duration::from_secs(30);
 
 pub struct AppState {
     pub controller: Arc<Mutex<BleController>>,
+    /// Makes the watchdog act now instead of on its next tick.
+    wake: Arc<Notify>,
     pub reminder: Arc<ReminderController>,
 }
 
@@ -26,41 +32,47 @@ impl AppState {
     pub fn new(app: AppHandle) -> Self {
         Self {
             controller: Arc::new(Mutex::new(BleController::new(app))),
+            wake: Arc::new(Notify::new()),
             reminder: Arc::new(ReminderController::new()),
         }
     }
 
+    /// Connect to a desk we know, whenever it shows up. Restarts the wait if
+    /// one is running, because a Bluetooth reset silently kills its request.
+    pub async fn auto_connect(&self, address: String) {
+        self.controller.lock().await.wait_for(address);
+        self.wake.notify_one();
+    }
+
     /// Background watchdog. macOS CoreBluetooth goes silent on sleep/wake —
     /// no `didDisconnectPeripheral` fires, so the app thinks it's still
-    /// Connected while the link is dead. We poll `is_connected()` every 5 s
-    /// (3 s timeout to survive a stale CBPeripheral that hangs on query per
-    /// btleplug #25), emit `Reconnecting { attempt }` so the UI can show
-    /// progress, then drive a reconnect.
+    /// Connected while the link is dead. We probe the link every 5 s, and
+    /// reconnect in three phases so user commands (especially `disconnect`)
+    /// stay responsive:
+    ///   (A) short lock: drop the dead session, mark Reconnecting
+    ///   (B) no lock:    wait for the desk, for as long as it takes
+    ///   (C) lock:       discover, subscribe, DPG handshake
     ///
-    /// Lock discipline — the reconnect runs in three phases so user
-    /// commands (especially `disconnect`) stay responsive during the ~6 s
-    /// scan window:
-    ///   (A) short lock: mark Reconnecting + force_stale
-    ///   (B) no lock:     adapter scan for the last known address
-    ///   (C) short lock: install the peripheral (connect + discover +
-    ///                   subscribe + DPG handshake)
-    ///
-    /// On `MAX_RECONNECT_ATTEMPTS` back-to-back failures we park at
-    /// `Disconnected` + surface a toast — the user drives the next retry.
+    /// An idle desk can stay silent for minutes, so (B) has no time limit; the
+    /// user cancels with Disconnect. Only real failures count, and after
+    /// `MAX_RECONNECT_ATTEMPTS` in a row we park at `Disconnected`.
     pub async fn run_reconnect_loop(app: AppHandle) {
-        let ctrl_arc = {
+        let (ctrl_arc, wake) = {
             let state = app.state::<AppState>();
-            state.controller.clone()
+            (state.controller.clone(), state.wake.clone())
         };
 
         let mut ticker = time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip the immediate first fire
 
-        let mut attempt: u32 = 0;
+        let mut failures: u32 = 0;
 
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = wake.notified() => {}
+            }
 
             let (step, peripheral, session) = {
                 let ctrl = ctrl_arc.lock().await;
@@ -71,18 +83,18 @@ impl AppState {
                 (Step::Probe, Some(peripheral)) => {
                     // Off-lock: a dead handle can take seconds to answer.
                     if link_is_alive(peripheral).await {
-                        attempt = 0;
+                        failures = 0;
                         continue;
                     }
                 }
                 (Step::Retry, _) => {}
                 _ => {
-                    attempt = 0;
+                    failures = 0;
                     continue;
                 }
             }
 
-            // Phase A — short lock: drop the dead session, show progress.
+            // Phase A
             let address = {
                 let mut ctrl = ctrl_arc.lock().await;
                 let step = next_step(ctrl.state());
@@ -93,71 +105,98 @@ impl AppState {
                 };
                 let address = ctrl.last_connected_address().map(String::from);
                 let (true, Some(address)) = (still_ours, address) else {
-                    attempt = 0;
+                    failures = 0;
                     continue;
                 };
-                attempt += 1;
-                log::warn!("watchdog: link lost, reconnect {attempt}/{MAX_RECONNECT_ATTEMPTS}");
                 if step == Step::Probe {
+                    log::warn!("watchdog: link lost");
                     ctrl.force_stale().await;
                 }
-                ctrl.mark_reconnecting(attempt);
+                ctrl.mark_reconnecting(failures + 1);
                 address
             };
 
-            // If the link is half alive, the desk keeps it and never advertises,
-            // so the scan below would not find it. Let go first.
+            // If the link is half alive, the desk keeps it and never answers a
+            // new request. Let go first.
             if let Some(old) = peripheral {
                 let _ = time::timeout(Duration::from_secs(2), old.disconnect()).await;
             }
 
-            // Phase B — no lock: slow adapter scan. `disconnect()` and other
-            // commands can interleave here.
-            let scan = scan_for_address(&address).await;
+            // Phase B
+            log::info!("watchdog: waiting for the desk");
+            let connect = keep_asking(|| async {
+                let peripheral = known_desk(&address).await?;
+                peripheral.connect().await?;
+                Ok::<_, DeskError>(peripheral)
+            });
+            let wanted = || async { next_step(ctrl_arc.lock().await.state()) == Step::Retry };
+            let hint = async {
+                time::sleep(HINT_AFTER).await;
+                emit_error(
+                    &app,
+                    "desk_silent",
+                    "Still looking for the desk. If it takes too long, press the \
+                     Bluetooth button on the desk.",
+                );
+                std::future::pending::<()>().await;
+            };
+            let found = tokio::select! {
+                found = run_while_wanted(connect, wanted) => found,
+                () = wake.notified() => None,
+                () = hint => None,
+            };
+            let Some(found) = found else {
+                log::info!("watchdog: wait stopped");
+                continue;
+            };
 
-            // Phase C — lock: install, unless the user took over during B.
+            // Phase C — unless the user took over during B.
             let mut ctrl = ctrl_arc.lock().await;
             if next_step(ctrl.state()) != Step::Retry {
                 log::info!(
-                    "watchdog: state changed during scan ({}), standing down",
+                    "watchdog: state changed while waiting ({}), standing down",
                     state_log_label(ctrl.state())
                 );
-                attempt = 0;
+                failures = 0;
                 continue;
             }
-            let result = match scan {
+            let result = match found {
                 Ok(peripheral) => ctrl.install_peripheral(peripheral).await,
                 Err(e) => Err(e),
             };
             match result {
                 Ok(info) => {
-                    log::info!("watchdog: reconnected to {}", info.device);
-                    attempt = 0;
-                }
-                Err(e) if attempt < MAX_RECONNECT_ATTEMPTS => {
-                    log::warn!("watchdog: reconnect failed: {e}");
-                    // Stay in Reconnecting so the next tick tries again.
-                    ctrl.mark_reconnecting(attempt);
+                    log::info!("watchdog: connected to {}", info.device);
+                    failures = 0;
                 }
                 Err(e) => {
-                    log::error!("watchdog: giving up after {attempt} attempts: {e}");
-                    ctrl.force_stale().await;
-                    let _ = app.emit(
-                        EVT_ERROR,
-                        DeskErrorPayload {
-                            code: "reconnect_exhausted".into(),
-                            message: format!(
-                                "Could not reconnect after {attempt} attempts. \
-                                 Reopen the panel to try again."
-                            ),
-                            recoverable: true,
-                        },
-                    );
-                    attempt = 0;
+                    failures += 1;
+                    log::warn!("watchdog: attempt {failures}/{MAX_RECONNECT_ATTEMPTS} failed: {e}");
+                    if failures < MAX_RECONNECT_ATTEMPTS {
+                        // Stay in Reconnecting so the next tick tries again.
+                        ctrl.mark_reconnecting(failures + 1);
+                    } else {
+                        ctrl.force_stale().await;
+                        emit_error(
+                            &app,
+                            "reconnect_exhausted",
+                            "Could not connect to the desk. Reopen the panel to try again.",
+                        );
+                        failures = 0;
+                    }
                 }
             }
         }
     }
+}
+
+fn emit_error(app: &AppHandle, code: &str, message: &str) {
+    let payload = DeskErrorPayload {
+        code: code.into(),
+        message: message.into(),
+        recoverable: true,
+    };
+    let _ = app.emit(EVT_ERROR, payload);
 }
 
 /// CoreBluetooth keeps returning a cached `is_connected() == true` for minutes
@@ -178,6 +217,37 @@ async fn link_is_alive(peripheral: &Peripheral) -> bool {
         log::warn!("watchdog: rssi probe: {rssi:?}");
     }
     false
+}
+
+/// Run `work` for as long as it takes. Gives up only when `wanted` says no.
+async fn run_while_wanted<T, F>(work: impl Future<Output = T>, wanted: impl Fn() -> F) -> Option<T>
+where
+    F: Future<Output = bool>,
+{
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Some(done),
+            () = time::sleep(Duration::from_secs(1)) => {
+                if !wanted().await {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Repeat a request that gets no answer. macOS can drop one without telling us,
+/// and it listens harder during the first seconds of a new one.
+async fn keep_asking<T, F>(ask: impl Fn() -> F) -> T
+where
+    F: Future<Output = T>,
+{
+    loop {
+        if let Ok(answer) = time::timeout(ASK_AGAIN_AFTER, ask()).await {
+            return answer;
+        }
+    }
 }
 
 /// What the watchdog does on a tick.
@@ -237,5 +307,37 @@ mod tests {
     #[test]
     fn nothing_happens_while_disconnected() {
         assert_eq!(next_step(&ConnectionState::Disconnected), Step::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_desk_is_awaited_for_as_long_as_it_takes() {
+        let ten_minutes = time::sleep(Duration::from_secs(600));
+        let found = run_while_wanted(ten_minutes, || async { true }).await;
+        assert!(found.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ends_soon_after_the_user_cancels() {
+        let start = time::Instant::now();
+        let cancelled = || async move { start.elapsed() < Duration::from_secs(3) };
+        let found = run_while_wanted(std::future::pending::<()>(), cancelled).await;
+        assert!(found.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_died_silently_is_sent_again() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            let answers = asked.get() == 3;
+            async move {
+                if !answers {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let answered = time::timeout(Duration::from_secs(600), keep_asking(ask)).await;
+        assert!(answered.is_ok());
     }
 }

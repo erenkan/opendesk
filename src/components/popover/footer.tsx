@@ -25,7 +25,7 @@ export function Footer({ connection, onScan, onConnect, onDisconnect, onSettings
       case 'scanning':
         return 'Scanning…';
       case 'reconnecting':
-        return `Reconnecting (${connection.attempt})`;
+        return 'Looking for desk…';
       default:
         return 'Not connected';
     }
